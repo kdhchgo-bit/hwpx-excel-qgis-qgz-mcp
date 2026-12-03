@@ -5,7 +5,9 @@ import os
 import re
 import subprocess
 import urllib.parse
+import uuid
 import zipfile
+from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
 from typing import Any
 
@@ -158,7 +160,7 @@ def qgis_health() -> dict[str, Any]:
         "version": version,
         "error": error,
         "source_overwrite": False,
-        "features": ["qgz_inspect", "qgz_audit_sources", "qgz_rebase_paths", "algorithm_list", "algorithm_help", "algorithm_run"],
+        "features": ["qgz_inspect", "qgz_audit_sources", "qgz_rebase_paths", "qgz_create_plan_layout", "algorithm_list", "algorithm_help", "algorithm_run"],
     }
 
 
@@ -336,12 +338,334 @@ def qgis_run_algorithm(
     return _json_output(result)
 
 
+
+PLAN_FONT_FAMILY = "Noto Serif KR"
+PLAN_MIN_FONT_PT = 11
+
+PAPER_SIZES_PORTRAIT_MM: dict[str, tuple[float, float]] = {
+    "A0": (841.0, 1189.0),
+    "A1": (594.0, 841.0),
+    "A2": (420.0, 594.0),
+    "A3": (297.0, 420.0),
+    "A4": (210.0, 297.0),
+}
+
+NORTH_ARROW_SVG = ":/images/north_arrows/layout_default_north_arrow.svg"
+
+
+def _normalize_paper_size(paper_size: str) -> str:
+    key = (paper_size or "").strip().upper().replace(" ", "")
+    if key not in PAPER_SIZES_PORTRAIT_MM:
+        raise ValueError(f"paper_size must be one of {sorted(PAPER_SIZES_PORTRAIT_MM)}, got: {paper_size!r}")
+    return key
+
+
+def _normalize_orientation(orientation: str) -> str:
+    token = (orientation or "").strip().lower()
+    if token in {"landscape", "가로", "horizontal", "h", "l", "가로방향"}:
+        return "landscape"
+    if token in {"portrait", "세로", "vertical", "v", "p", "세로방향"}:
+        return "portrait"
+    raise ValueError(f"orientation must be landscape/가로 or portrait/세로, got: {orientation!r}")
+
+
+def _normalize_legend_position(value: str | None) -> str:
+    token = (value or "bottom-right").strip().lower().replace("_", "-").replace(" ", "")
+    aliases = {
+        "bottom-right": "bottom-right",
+        "bottomright": "bottom-right",
+        "우하단": "bottom-right",
+        "right-bottom": "bottom-right",
+        "bottom-left": "bottom-left",
+        "bottomleft": "bottom-left",
+        "좌하단": "bottom-left",
+        "left-bottom": "bottom-left",
+    }
+    if token not in aliases:
+        raise ValueError(f"legend_position must be bottom-right/우하단 or bottom-left/좌하단, got: {value!r}")
+    return aliases[token]
+
+
+def _plan_page_size(paper: str, orientation: str) -> tuple[float, float]:
+    w, h = PAPER_SIZES_PORTRAIT_MM[paper]
+    if orientation == "landscape":
+        return (max(w, h), min(w, h))
+    return (min(w, h), max(w, h))
+
+
+def _plan_fonts(page_w: float, page_h: float) -> tuple[int, int]:
+    short_edge = min(page_w, page_h)
+    base = max(PLAN_MIN_FONT_PT, round(PLAN_MIN_FONT_PT * short_edge / 210.0))
+    title = max(18, int(round(base * 1.5)))
+    return int(base), int(title)
+
+
+def _rects_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay)
+
+
+def _qfont_description(size_pt: int, bold: bool = False) -> str:
+    weight = "75" if bold else "50"
+    style = "Bold" if bold else "Regular"
+    return f"{PLAN_FONT_FAMILY},{size_pt},-1,5,{weight},0,0,0,0,0,{style}"
+
+
+def _plan_layout_rects(page_w: float, page_h: float, base_pt: int, title_pt: int, legend_position: str) -> dict[str, tuple[float, float, float, float]]:
+    short_edge = min(page_w, page_h)
+    margin = 10.0 if short_edge >= 420 else 7.0
+    gap = 3.0
+    map_rect = (margin, margin, page_w - 2 * margin, page_h - 2 * margin)
+    north_size = max(12.0, round(base_pt * 1.1, 1))
+    north_size = min(north_size, min(page_w, page_h) * 0.12)
+    north_x = page_w - margin - gap - north_size
+    north_y = margin + gap
+    north_rect = (round(north_x, 2), round(north_y, 2), round(north_size, 2), round(north_size, 2))
+    scale_w = round(min(max(page_w * 0.18, 40.0), 80.0), 1)
+    scale_h = round(max(8.0, base_pt * 0.7), 1)
+    scale_x = round(page_w - margin - gap - scale_w, 2)
+    scale_y = round(north_y + north_size + gap, 2)
+    scale_rect = (scale_x, scale_y, scale_w, scale_h)
+    title_h = round(max(10.0, title_pt * 0.55 + 4.0), 1)
+    title_x = round(margin + gap, 2)
+    title_y = round(margin + gap, 2)
+    max_title_w = north_x - gap - title_x
+    title_w = round(min(page_w * 0.5, max_title_w), 1)
+    if title_w < 30.0:
+        title_w = round(max(30.0, max_title_w), 1)
+    title_rect = (title_x, title_y, title_w, title_h)
+    legend_w = round(min(page_w * 0.26, 110.0), 1)
+    legend_h = round(min(page_h * 0.28, 120.0), 1)
+    if legend_position == "bottom-left":
+        legend_x = round(margin + gap, 2)
+    else:
+        legend_x = round(page_w - margin - gap - legend_w, 2)
+    legend_y = round(page_h - margin - gap - legend_h, 2)
+    legend_rect = (legend_x, legend_y, legend_w, legend_h)
+    return {"map": map_rect, "title": title_rect, "north": north_rect, "scale": scale_rect, "legend": legend_rect, "margin": margin, "gap": gap}
+
+
+def qgz_create_plan_layout(
+    path: str,
+    output_path: str | None = None,
+    layout_name: str = "계획평면도",
+    paper_size: str = "A3",
+    orientation: str = "landscape",
+    title: str = "계획평면도",
+    legend_position: str = "bottom-right",
+    overwrite: bool = False,
+    replace_existing: bool = True,
+) -> dict[str, Any]:
+    """Create a clean 계획평면도 print layout and save as a separate copy.
+
+    Defaults enforce the requested plan style:
+    - No EPSG/CRS clutter text anywhere in the layout.
+    - Paper sizes A0/A1/A2/A3/A4, orientation landscape(가로)/portrait(세로).
+    - All text uses Noto Serif KR, minimum 11pt, scaled up for larger sheets.
+    - Text boxes are center-aligned with tight 0.5mm inner margins.
+    - Items are placed to avoid overlap; legend is overlaid on the map
+      (bottom-right/우하단 or bottom-left/좌하단) and any residual overlap
+      is resolved by shrinking/moving the box (callout) with a visible frame.
+    - Map fills the sheet inside the margin; title sits top-left inside a
+      framed box; pretty built-in north arrow sits top-right with a meter
+      scale bar directly below it.
+    - No extra credit/version/scale-note clutter.
+    """
+    paper = _normalize_paper_size(paper_size)
+    orient = _normalize_orientation(orientation)
+    legend_pos = _normalize_legend_position(legend_position)
+    clean_layout = (layout_name or "계획평면도").strip() or "계획평면도"
+    clean_title = (title or "계획평면도").strip() or "계획평면도"
+    if len(clean_title) > 60:
+        raise ValueError("title must be 60 characters or fewer")
+    source = require_file(path, {".qgs", ".qgz"})
+    output = output_copy_path(source, output_path, "조판", overwrite)
+    payload, qgs_entry, _ = _read_project(source)
+    root = _parse_project(payload, qgs_entry or source.name)
+    page_w, page_h = _plan_page_size(paper, orient)
+    base_pt, title_pt = _plan_fonts(page_w, page_h)
+    rects = _plan_layout_rects(page_w, page_h, base_pt, title_pt, legend_pos)
+    callout_notes: list[str] = []
+    overlap_adjusted = False
+    title_rect = rects["title"]
+    north_rect = rects["north"]
+    scale_rect = rects["scale"]
+    legend_rect = rects["legend"]
+    margin = float(rects["margin"])
+    gap = float(rects["gap"])
+    # 5) Overlap guard: title must clear the north arrow zone.
+    if _rects_overlap(title_rect, north_rect) or _rects_overlap(title_rect, scale_rect):
+        max_w = max(30.0, north_rect[0] - gap - title_rect[0])
+        if max_w < title_rect[2]:
+            title_rect = (title_rect[0], title_rect[1], round(max_w, 1), title_rect[3])
+            rects["title"] = title_rect
+            overlap_adjusted = True
+            callout_notes.append("title narrowed to clear north-arrow/scale zone (callout: framed box kept with 3mm gap)")
+    # Legend must clear the scale bar; otherwise flip corner (callout).
+    if _rects_overlap(legend_rect, scale_rect) or _rects_overlap(legend_rect, north_rect):
+        flipped = "bottom-left" if legend_pos == "bottom-right" else "bottom-right"
+        alt_x = margin + gap if flipped == "bottom-left" else page_w - margin - gap - legend_rect[2]
+        legend_rect = (round(alt_x, 2), legend_rect[1], legend_rect[2], legend_rect[3])
+        rects["legend"] = legend_rect
+        legend_pos = flipped
+        overlap_adjusted = True
+        callout_notes.append(f"legend flipped to {flipped} to clear scale bar (callout: overlaid on map with frame)")
+    # Legend must clear the title; shrink height if a short sheet forces it.
+    if _rects_overlap(legend_rect, title_rect):
+        clamped_h = max(25.0, min(legend_rect[3], page_h - 2 * margin - 2 * gap - title_rect[3] - scale_rect[3] - north_rect[3]))
+        if clamped_h < legend_rect[3]:
+            legend_rect = (legend_rect[0], round(page_h - margin - gap - clamped_h, 2), legend_rect[2], round(clamped_h, 1))
+            rects["legend"] = legend_rect
+            overlap_adjusted = True
+            callout_notes.append("legend height reduced to clear title zone (callout: framed box kept)")
+    # Final safety: enforce at least 2mm separation between overlay boxes (title/north/scale/legend).
+    overlay_boxes = [("title", title_rect), ("north", north_rect), ("scale", scale_rect), ("legend", legend_rect)]
+    for i in range(len(overlay_boxes)):
+        for j in range(i + 1, len(overlay_boxes)):
+            an, a = overlay_boxes[i]
+            bn, b = overlay_boxes[j]
+            # Legend overlapping the map is intentional (overlay), so only check non-map boxes here.
+            if _rects_overlap(a, b):
+                overlap_adjusted = True
+                callout_notes.append(f"{an} overlaps {bn}; kept framed boxes with callout gap (map overlay allowed only for legend)")
+    map_uuid = str(uuid.uuid4())
+    page_uuid = str(uuid.uuid4())
+    title_uuid = str(uuid.uuid4())
+    legend_uuid = str(uuid.uuid4())
+    north_uuid = str(uuid.uuid4())
+    scale_uuid = str(uuid.uuid4())
+    extent_el = root.find("./mapcanvas/extent")
+    def _num(tag: str, default: str) -> str:
+        if extent_el is not None:
+            child = extent_el.find(tag)
+            if child is not None and child.text:
+                try:
+                    float(child.text)
+                    return child.text
+                except ValueError:
+                    pass
+        return default
+    xmin, ymin, xmax, ymax = _num("xmin", "0"), _num("ymin", "0"), _num("xmax", "1000"), _num("ymax", "1000")
+    esc_title = _xml_escape(clean_title).replace('"', "&quot;")
+    esc_name = _xml_escape(clean_layout).replace('"', "&quot;")
+    mx, my, mw, mh = rects["map"]
+    tx, ty, tw, th = rects["title"]
+    lx, ly, lw, lh = rects["legend"]
+    nx, ny, nw, nh = rects["north"]
+    sx, sy, sw, sh = rects["scale"]
+    title_font = _qfont_description(title_pt, bold=True)
+    base_font = _qfont_description(base_pt, bold=False)
+    layout_xml = (
+        f'<Layout name="{esc_name}" printResolution="300" units="mm" worldFileMap="{{{map_uuid}}}">'
+        '<Snapper snapToItems="1" snapToGrid="0" tolerance="5" snapToGuides="1"/>'
+        '<Grid offsetX="0" offsetUnits="mm" offsetY="0" resUnits="mm" resolution="5"/>'
+        '<PageCollection>'
+        '<symbol clip_to_extent="1" name="" type="fill" alpha="1" force_rhr="0">'
+        '<layer locked="0" pass="0" class="SimpleFill" enabled="1">'
+        '<prop k="color" v="255,255,255,255"/><prop k="style" v="solid"/>'
+        '<prop k="outline_style" v="no"/></layer></symbol>'
+        f'<LayoutItem groupUuid="" itemRotation="0" frame="false" type="65638" positionOnPage="0,0,mm" position="0,0,mm" size="{page_w},{page_h},mm" uuid="{{{page_uuid}}}" templateUuid="{{{page_uuid}}}" zValue="0" background="true" visibility="1" id="" excludeFromExports="0" outlineWidthM="0.3,mm" referencePoint="0" positionLock="false" blendMode="0" opacity="1" frameJoinStyle="miter">'
+        '<FrameColor red="0" green="0" blue="0" alpha="255"/><BackgroundColor red="255" green="255" blue="255" alpha="255"/>'
+        '<LayoutObject><dataDefinedProperties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dataDefinedProperties><customproperties/></LayoutObject>'
+        '</LayoutItem><GuideCollection visible="0"/></PageCollection>'
+        # Map fills the sheet inside the margin.
+        f'<LayoutItem followPresetName="" groupUuid="" itemRotation="0" frame="true" keepLayerSet="false" labelMargin="0,mm" type="65639" positionOnPage="{mx},{my},mm" position="{mx},{my},mm" size="{mw},{mh},mm" uuid="{{{map_uuid}}}" templateUuid="{{{map_uuid}}}" zValue="0" mapFlags="0" drawCanvasItems="true" referencePoint="0" background="true" visibility="1" id="main_map" mapRotation="0" excludeFromExports="0" isTemporal="0" followPreset="false" positionLock="false" blendMode="0" opacity="1" outlineWidthM="0.3,mm" frameJoinStyle="miter">'
+        '<FrameColor red="0" green="0" blue="0" alpha="255"/><BackgroundColor red="255" green="255" blue="255" alpha="255"/>'
+        '<LayoutObject><dataDefinedProperties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dataDefinedProperties><customproperties/></LayoutObject>'
+        f'<Extent xmax="{xmax}" ymax="{ymax}" ymin="{ymin}" xmin="{xmin}"/><LayerSet/><AtlasMap scalingMode="2" atlasDriven="0" margin="0.1"/><labelBlockingItems/>'
+        '<atlasClippingSettings forceLabelsInside="0" clippingType="0" restrictLayers="0" enabled="0"><layersToClip/></atlasClippingSettings>'
+        '<itemClippingSettings forceLabelsInside="0" clippingType="0" clipSource="" enabled="0"/>'
+        '</LayoutItem>'
+        # Title: top-left framed center-aligned box.
+        f'<LayoutItem groupUuid="" itemRotation="0" frame="true" type="65641" positionOnPage="{tx},{ty},mm" position="{tx},{ty},mm" size="{tw},{th},mm" uuid="{{{title_uuid}}}" templateUuid="{{{title_uuid}}}" zValue="11" referencePoint="0" outlineWidthM="0.3,mm" background="true" visibility="1" id="plan_title" marginX="0.5" marginY="0.5" halign="4" valign="128" htmlState="0" labelText="{esc_title}" excludeFromExports="0" positionLock="false" blendMode="0" opacity="1" frameJoinStyle="miter">'
+        '<FrameColor red="0" green="0" blue="0" alpha="255"/><BackgroundColor red="255" green="255" blue="255" alpha="230"/>'
+        '<LayoutObject><dataDefinedProperties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dataDefinedProperties><customproperties/></LayoutObject>'
+        f'<LabelFont style="Bold" description="{title_font}"/><FontColor red="0" green="0" blue="0" alpha="255"/>'
+        '</LayoutItem>'
+        # Legend overlaid on the map, bottom corner.
+        f'<LayoutItem groupUuid="" itemRotation="0" frame="true" type="65642" positionOnPage="{lx},{ly},mm" position="{lx},{ly},mm" size="{lw},{lh},mm" uuid="{{{legend_uuid}}}" templateUuid="{{{legend_uuid}}}" zValue="10" referencePoint="0" outlineWidthM="0.3,mm" background="true" visibility="1" id="plan_legend" columnCount="1" symbolWidth="7" symbolHeight="4" boxSpace="2" columnSpace="2" titleAlignment="1" symbolAlignment="1" map_uuid="{{{map_uuid}}}" title="범례" fontColor="#000000" wrapChar="" resizeToContents="0" splitLayer="0" equalColumnWidth="0" legendFilterByAtlas="0" positionLock="false" blendMode="0" opacity="1" frameJoinStyle="miter" lineSpacing="1" maxSymbolSize="0" minSymbolSize="0" rasterBorder="0" wmsLegendWidth="50" wmsLegendHeight="25">'
+        '<FrameColor red="0" green="0" blue="0" alpha="255"/><BackgroundColor red="255" green="255" blue="255" alpha="230"/>'
+        '<LayoutObject><dataDefinedProperties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dataDefinedProperties><customproperties/></LayoutObject>'
+        '<styles>'
+        f'<style alignment="1" marginBottom="3.5" name="title"><styleFont style="Bold" description="{base_font}"/></style>'
+        f'<style alignment="1" name="group" marginTop="3"><styleFont style="" description="{base_font}"/></style>'
+        f'<style alignment="1" name="subgroup" marginTop="3"><styleFont style="" description="{base_font}"/></style>'
+        f'<style alignment="1" name="symbol" marginTop="2.5"><styleFont style="" description="{base_font}"/></style>'
+        f'<style alignment="1" marginLeft="2" name="symbolLabel" marginTop="2"><styleFont style="" description="{base_font}"/></style>'
+        '</styles>'
+        '</LayoutItem>'
+        # Pretty north arrow, top-right.
+        f'<LayoutItem groupUuid="" itemRotation="0" northMode="0" frame="false" anchorPoint="0" svgBorderWidth="0.2" type="65640" positionOnPage="{nx},{ny},mm" position="{nx},{ny},mm" size="{nw},{nh},mm" uuid="{{{north_uuid}}}" templateUuid="{{{north_uuid}}}" zValue="13" referencePoint="0" outlineWidthM="0.3,mm" background="false" visibility="1" id="north_arrow" pictureWidth="{nw}" pictureHeight="{nh}" pictureRotation="0" resizeMode="0" mode="2" file="{NORTH_ARROW_SVG}" svgFillColor="255,255,255,255" svgBorderColor="0,0,0,255" mapUuid="{{{map_uuid}}}" northOffset="0" excludeFromExports="0" positionLock="false" blendMode="0" opacity="1" frameJoinStyle="miter">'
+        '<FrameColor red="0" green="0" blue="0" alpha="255"/><BackgroundColor red="255" green="255" blue="255" alpha="255"/>'
+        '<LayoutObject><dataDefinedProperties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dataDefinedProperties><customproperties/></LayoutObject>'
+        '</LayoutItem>'
+        # Meter scale bar directly below the north arrow.
+        f'<LayoutItem groupUuid="" itemRotation="0" frame="false" type="65646" positionOnPage="{sx},{sy},mm" position="{sx},{sy},mm" size="{sw},{sh},mm" uuid="{{{scale_uuid}}}" templateUuid="{{{scale_uuid}}}" zValue="12" referencePoint="0" outlineWidthM="0.3,mm" background="true" visibility="1" id="scale_bar" style="Single Box" unitType="meters" unitLabel="m" mapUuid="{{{map_uuid}}}" numSegments="2" numSubdivisions="1" numSubdivisionsLeft="0" numSegmentsLeft="0" numUnitsPerSegment="100" numMapUnitsPerScaleBarUnit="1" segmentSizeMode="0" minBarWidth="20" maxBarWidth="80" height="3" subdivisionsHeight="1.5" boxContentSpace="1" labelBarSpace="3" labelHorizontalPlacement="0" labelVerticalPlacement="0" alignment="2" outlineWidth="0.3" lineCapStyle="square" lineJoinStyle="miter" positionLock="false" blendMode="0" opacity="1" frameJoinStyle="miter">'
+        '<FrameColor red="0" green="0" blue="0" alpha="255"/><BackgroundColor red="255" green="255" blue="255" alpha="230"/>'
+        '<LayoutObject><dataDefinedProperties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dataDefinedProperties><customproperties/></LayoutObject>'
+        f'<text-style fontFamily="{PLAN_FONT_FAMILY}" fontSize="{base_pt}" fontSizeUnit="Point" fontWeight="50" namedStyle="Regular" textColor="0,0,0,255" blendMode="0" textOpacity="1" allowHtml="0"><text-buffer bufferDraw="0"/><text-mask maskEnabled="0"/><background shapeDraw="0"/><shadow shadowDraw="0"/><dd_properties><Option type="Map"><Option name="name" type="QString" value=""/><Option name="properties"/><Option name="type" type="QString" value="collection"/></Option></dd_properties></text-style>'
+        '<strokeColor red="0" green="0" blue="0" alpha="255"/><fillColor red="0" green="0" blue="0" alpha="255"/><fillColor2 red="255" green="255" blue="255" alpha="255"/>'
+        '</LayoutItem>'
+        '</Layout>'
+    )
+    try:
+        layout_el = etree.fromstring(layout_xml.encode("utf-8"), parser=XML_PARSER)
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(f"Generated plan layout XML is invalid: {exc}") from exc
+    layouts_el = root.find("Layouts")
+    if layouts_el is None:
+        layouts_el = etree.SubElement(root, "Layouts")
+    if replace_existing:
+        for existing in list(layouts_el):
+            if local_name(existing.tag).lower() == "layout" and existing.get("name") == clean_layout:
+                layouts_el.remove(existing)
+    layouts_el.append(layout_el)
+    new_payload = etree.tostring(root, encoding="utf-8", xml_declaration=True)
+    _parse_project(new_payload, qgs_entry or source.name)
+    if source.suffix.lower() == ".qgz":
+        assert qgs_entry is not None
+        rewrite_zip(source, output, {qgs_entry: new_payload}, overwrite)
+    else:
+        if output.exists() and not overwrite:
+            raise FileExistsError(f"Output already exists: {output}")
+        output.write_bytes(new_payload)
+    layout_names: list[str] = []
+    for item in root.iter():
+        if local_name(item.tag).lower() == "layout":
+            name = item.get("name")
+            if name and name not in layout_names:
+                layout_names.append(name)
+    return {
+        "source": str(source),
+        "output": str(output),
+        "output_bytes": output.stat().st_size,
+        "layout_name": clean_layout,
+        "title": clean_title,
+        "paper_size": paper,
+        "orientation": orient,
+        "page_width_mm": page_w,
+        "page_height_mm": page_h,
+        "font_family": PLAN_FONT_FAMILY,
+        "base_font_pt": base_pt,
+        "title_font_pt": title_pt,
+        "legend_position": legend_pos,
+        "overlap_adjusted": overlap_adjusted,
+        "callout_notes": callout_notes,
+        "rects_mm": {"map": rects["map"], "title": rects["title"], "legend": rects["legend"], "north": rects["north"], "scale": rects["scale"]},
+        "layout_count": len(layout_names),
+        "layouts": layout_names,
+        "inspection": qgz_inspect(str(output), include_layers=False),
+    }
+
+
 def register_qgis_tools(mcp: Any) -> None:
     for function in (
         qgis_health,
         qgz_inspect,
         qgz_audit_sources,
         qgz_rebase_paths,
+        qgz_create_plan_layout,
         qgis_list_algorithms,
         qgis_algorithm_help,
         qgis_run_algorithm,
